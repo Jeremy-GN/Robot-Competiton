@@ -255,19 +255,20 @@ static void update_control(uint32_t now_ms, uint32_t elapsed_ms) {
         have_previous_r = 0;
     }
 
-    int16_t left_target = 0;
-    int16_t right_target = 0;
+    static int16_t left_target = 0;
+    static int16_t right_target = 0;
 
     float multiplier = 3 * (1620 + weighted_position)/1620.0;
 
     switch (state) {
-        case 1: right_target = target * 2; left_target = target * 2; break; // forward
+        case 1: right_target = target * 2.3; left_target = target * 2.3; break; // forward
         case 2: left_target = multiplier * target; right_target = (1/(multiplier * 3)) * target; break; // right turn
         case 3: left_target = (1/(multiplier * 3)) * target; right_target = multiplier * target; break; // left turn
         case 4: left_target = 1.3 * target; right_target = -(int8_t)target; break; // tank turn right
         case 5: right_target = 1.3 * target; left_target = -(int8_t)target; break; // tank turn left
         case 6: left_target = 2 * target; right_target = -(int8_t)target * 1.23; break; // tank turn right
         case 7: right_target = 2 * target; left_target = -(int8_t)target * 1.23; break; // tank turn left
+        case 8: left_target = -(int8_t)target; right_target = -(int8_t)target; break; // reverse
         default: break; // stop
     }
 
@@ -393,7 +394,10 @@ int main(void) {
                 online = 0;
                 uint32_t now_ms = systick_ms;
                 uint32_t elapsed_ms = now_ms - last_control_ms;
-                if (weighted_position < 400 && weighted_position > -400){
+                if (leds_on == 0){
+                    TIM4->CCR3 = 1570;
+                    TIM4->CCR1 = 1460;
+                } else if (weighted_position < 400 && weighted_position > -400){
                     state = 1;
                     if (elapsed_ms >= RPM_WINDOW_MS) {
                         last_control_ms = now_ms;
