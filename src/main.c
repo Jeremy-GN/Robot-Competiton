@@ -44,11 +44,11 @@ char buffer[30]; // one row of OLED text
 #define SERVO_MAX_US 1720
 #define SERVO_MAX_OFFSET_US 220
 #define SERVO_MAX_STEP_US 20
-#define SPEED_KP_NUMERATOR 7
+#define SPEED_KP_NUMERATOR 5.5
 #define SPEED_KP_DENOMINATOR 4
-#define SPEED_KI_DIVISOR 240
+#define SPEED_KI_DIVISOR 270
 #define SPEED_INTEGRAL_LIMIT 20000
-#define SPEED_KD_MULTIPLIER 0.5
+#define SPEED_KD_MULTIPLIER 0.8
 
 volatile uint32_t systick_ms = 0;
 volatile uint8_t target = 0;
@@ -61,6 +61,7 @@ volatile uint8_t feedback_r_valid = 0;
 volatile int32_t rpm_l = 0;
 volatile int32_t rpm_r = 0;
 volatile uint8_t start = 0; // 0: stop, 1: on
+volatile uint8_t gap_recovery_state = 0; // 0=idle, 1=backing, 2=aligning, 3=searching
 uint8_t online = 0;
 uint8_t crossed = 0;
 uint8_t leds_on = 0;
@@ -68,13 +69,18 @@ uint8_t state = 0;
 volatile int weighted_position = 0;
 int32_t prev_error = 0;
 
+
 int weight_position(int sen1, int sen2, int sen3, int sen4, int sen5){
     int position = 0;
     position += sen1 * 2000;
     position += sen2 * 1500;
     position += sen4 * -1500;
     position += sen5 * -2000; 
-    position /= (sen1 + sen2 + sen3 + sen4 + sen5);
+    int total = sen1 + sen2 + sen3 + sen4 + sen5;
+    if (total == 0) {
+        return 0;
+    }
+    position /= total;
     return position;
 }
 
@@ -261,14 +267,14 @@ static void update_control(uint32_t now_ms, uint32_t elapsed_ms) {
     float multiplier = 3 * (1620 + weighted_position)/1620.0;
 
     switch (state) {
-        case 1: right_target = target * 2.3; left_target = target * 2.3; break; // forward
-        case 2: left_target = multiplier * target; right_target = (1/(multiplier * 3)) * target; break; // right turn
-        case 3: left_target = (1/(multiplier * 3)) * target; right_target = multiplier * target; break; // left turn
-        case 4: left_target = 1.3 * target; right_target = -(int8_t)target; break; // tank turn right
-        case 5: right_target = 1.3 * target; left_target = -(int8_t)target; break; // tank turn left
-        case 6: left_target = 2 * target; right_target = -(int8_t)target * 1.23; break; // tank turn right
-        case 7: right_target = 2 * target; left_target = -(int8_t)target * 1.23; break; // tank turn left
-        case 8: left_target = -(int8_t)target; right_target = -(int8_t)target; break; // reverse
+        case 1: right_target = target * 3; left_target = target * 3; break; // forward
+        case 2: left_target = multiplier * target; right_target = (1/(multiplier * 1.9)) * target; break; // right turn
+        case 3: left_target = (1/(multiplier * 1.9)) * target; right_target = multiplier * target; break; // left turn
+        case 4: left_target = 1.25 * target; right_target = -(int8_t)target; break; // tank turn right
+        case 5: right_target = 1.25 * target; left_target = -(int8_t)target; break; // tank turn left
+        case 6: left_target = 2.4 * target; right_target = -(int8_t)target * 1.40; break; // tank turn right
+        case 7: right_target = 2.4 * target; left_target = -(int8_t)target * 1.40; break; // tank turn left
+        //case 8: left_target = -(int8_t)target; right_target = -(int8_t)target; break; // reverse
         default: break; // stop
     }
 
@@ -284,10 +290,12 @@ void EXTI9_5_IRQHandler(void){
     if (EXTI->PR & (1 << BTN_CENTER)){
         start = 0;
         state = 0;
+        gap_recovery_state = 0;
         EXTI->PR = (1 << BTN_CENTER); //Clear pending button flag
     } else if (EXTI->PR & (1 << BTN_UP)){
         start = 1;
         state = 3;
+        gap_recovery_state = 0;
         online = 0;
         EXTI->PR = (1 << BTN_UP); //Clear pending button flag
     } else {
@@ -314,6 +322,7 @@ int main(void) {
     SysTick_Config(180000);
 
     RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN; // Enable system configuration clock
+    RCC->APB1ENR |= RCC_APB1ENR_TIM5EN; // Enable clock for TIM5
 
     // LEDs, PD0 to PD7 as outputs
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIODEN;
@@ -321,21 +330,16 @@ int main(void) {
     LED_PORT->MODER |= (0x5555 << (LED1_PIN * 2));  // 01 = output
 
     uint32_t last_control_ms = systick_ms;
+    uint32_t start_ms = systick_ms;
 
     while (1) {
-        // print the counts and thresholds
-        snprintf(buffer, sizeof(buffer), "Target RPM: %03d    ", target);
-        OLED_Print(0, 0, buffer);
-        snprintf(buffer, sizeof(buffer), "L PWM %04d RPM %ld    ", (int)TIM4->CCR1, (long)rpm_l);
-        OLED_Print(1, 0, buffer);
-        snprintf(buffer, sizeof(buffer), "R PWM %04d RPM %ld    ", (int)TIM4->CCR3, (long)rpm_r);
-        OLED_Print(2, 0, buffer);
-        
         Read_ADC3_Channels(); // read the sensors
-
         weighted_position = weight_position(IRSensor1 - 167, IRSensor2 - 169, IRSensor3 - 165, IRSensor4 - 171, IRSensor5 - 225);
+
         snprintf(buffer, sizeof(buffer), "WP: %d    ", weighted_position);
-        OLED_Print(6, 0, buffer);
+        OLED_Print(0, 0, buffer);
+        snprintf(buffer, sizeof(buffer), "Lines Crossed: %d    ", crossed);
+        OLED_Print(1, 0, buffer);
 
         leds_on = 0;
         // IR1 -> LED1
@@ -381,9 +385,9 @@ int main(void) {
                 if (online == 0) {
                     online = 1;
                     crossed++;
-                    if (crossed >= 3){
-                        state = 0;
-                        update_control(now_ms, elapsed_ms);
+                    if (crossed == 2){
+                        TIM4->CCR3 = 1500;
+                        TIM4->CCR1 = 1500;
                         while(1){}
                     }
                     state = 1;
@@ -395,54 +399,73 @@ int main(void) {
                 uint32_t now_ms = systick_ms;
                 uint32_t elapsed_ms = now_ms - last_control_ms;
                 if (leds_on == 0){
-                    TIM4->CCR3 = 1570;
-                    TIM4->CCR1 = 1460;
-                } else if (weighted_position < 400 && weighted_position > -400){
-                    state = 1;
-                    if (elapsed_ms >= RPM_WINDOW_MS) {
-                        last_control_ms = now_ms;
-                        update_control(now_ms, elapsed_ms);
+                    if (now_ms - start_ms < 110000){
+                        TIM4->CCR3 = 1570;
+                        TIM4->CCR1 = 1460;
+                    } else {
+                        if (gap_recovery_state == 0) {
+                            gap_recovery_state = 1;
+                        }
+                        if (gap_recovery_state == 1 || gap_recovery_state == 2) {
+                            TIM4->CCR3 = 1570;
+                            TIM4->CCR1 = 1460;
+                        } else {
+                            TIM4->CCR3 = 1470;
+                            TIM4->CCR1 = 1560;
+                        }
                     }
-                
-                } else if (weighted_position >= 400 && weighted_position < 600){
-                    state = 2;
-                    if (elapsed_ms >= RPM_WINDOW_MS) {
-                        last_control_ms = now_ms;
-                        update_control(now_ms, elapsed_ms);
+                } else {
+                    if (gap_recovery_state == 1) {
+                        gap_recovery_state = 2;
                     }
-                } else if (weighted_position <= -400 && weighted_position > -600){
-                    state = 3;
-                    if (elapsed_ms >= RPM_WINDOW_MS) {
-                        last_control_ms = now_ms;
-                        update_control(now_ms, elapsed_ms);
+                    if (gap_recovery_state == 2 &&
+                        weighted_position > -300 && weighted_position < 300) {
+                        gap_recovery_state = 3;
                     }
-            
-                } else if (weighted_position >= 600 && weighted_position < 1380){
-                    state = 4;
-                    if (elapsed_ms >= RPM_WINDOW_MS) {
-                        last_control_ms = now_ms;
-                        update_control(now_ms, elapsed_ms);
-                    }
-                } else if (weighted_position <= -600 && weighted_position > -1380){
-                    state = 5;
-                    if (elapsed_ms >= RPM_WINDOW_MS) {
-                        last_control_ms = now_ms;
-                        update_control(now_ms, elapsed_ms);
-                    }
-                } else if (weighted_position >= 1380){
-                    state = 6;
-                    if (elapsed_ms >= RPM_WINDOW_MS) {
-                        last_control_ms = now_ms;
-                        update_control(now_ms, elapsed_ms);
-                    }
-                } else if (weighted_position <= -1380){
-                    state = 7;
-                    if (elapsed_ms >= RPM_WINDOW_MS) {
-                        last_control_ms = now_ms;
-                        update_control(now_ms, elapsed_ms);
+                    if (weighted_position < 400 && weighted_position > -400){
+                        state = 1;
+                        if (elapsed_ms >= RPM_WINDOW_MS) {
+                            last_control_ms = now_ms;
+                            update_control(now_ms, elapsed_ms);
+                        }
+                    } else if (weighted_position >= 400 && weighted_position < 800){
+                        state = 2;
+                        if (elapsed_ms >= RPM_WINDOW_MS) {
+                            last_control_ms = now_ms;
+                            update_control(now_ms, elapsed_ms);
+                        }
+                    } else if (weighted_position <= -400 && weighted_position > -800){
+                        state = 3;
+                        if (elapsed_ms >= RPM_WINDOW_MS) {
+                            last_control_ms = now_ms;
+                            update_control(now_ms, elapsed_ms);
+                        }
+                    } else if (weighted_position >= 800 && weighted_position < 1380){
+                        state = 4;
+                        if (elapsed_ms >= RPM_WINDOW_MS) {
+                            last_control_ms = now_ms;
+                            update_control(now_ms, elapsed_ms);
+                        }
+                    } else if (weighted_position <= -800 && weighted_position > -1380){
+                        state = 5;
+                        if (elapsed_ms >= RPM_WINDOW_MS) {
+                            last_control_ms = now_ms;
+                            update_control(now_ms, elapsed_ms);
+                        }
+                    } else if (weighted_position >= 1380){
+                        state = 6;
+                        if (elapsed_ms >= RPM_WINDOW_MS) {
+                            last_control_ms = now_ms;
+                            update_control(now_ms, elapsed_ms);
+                        }
+                    } else if (weighted_position <= -1380){
+                        state = 7;
+                        if (elapsed_ms >= RPM_WINDOW_MS) {
+                            last_control_ms = now_ms;
+                            update_control(now_ms, elapsed_ms);
+                        }
                     }
                 }
-                //delay_ms(50);
             } 
         } else if (start == 0){
                 TIM4->CCR3 = 1500;
